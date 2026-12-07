@@ -133,6 +133,23 @@ spec:
                 secretKeyRef:
                   name: coffeely-secrets
                   key: MAIL_PASSWORD
+            # Push-уведомления (FCM). Сервисный аккаунт монтируется файлом, а
+            # не уходит в env: JSON в env виден в `kubectl describe` и дампах.
+            # Пустой секрет/отсутствующий файл = push выключен, API работает.
+            - name: PUSH_ENABLED
+              value: "true"
+            - name: FCM_PROJECT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: coffeely-secrets
+                  key: FCM_PROJECT_ID
+                  optional: true
+            - name: FCM_CREDENTIALS_FILE
+              value: /etc/coffeely/fcm/service-account.json
+          volumeMounts:
+            - name: fcm
+              mountPath: /etc/coffeely/fcm
+              readOnly: true
           resources:
             requests:
               memory: "32Mi"
@@ -153,3 +170,13 @@ spec:
             initialDelaySeconds: 3
             periodSeconds: 5
             failureThreshold: 3
+      volumes:
+        # Файл сервисного аккаунта Firebase. optional: true — под стартует и
+        # без секрета (push выключен), иначе деплой вставал бы до настройки FCM.
+        - name: fcm
+          secret:
+            secretName: coffeely-secrets
+            optional: true
+            items:
+              - key: FCM_SERVICE_ACCOUNT
+                path: service-account.json
