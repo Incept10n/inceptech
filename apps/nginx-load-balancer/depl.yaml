@@ -88,6 +88,12 @@ spec:
             - name: openbao-server-tls
               mountPath: /etc/nginx/certs/openbao
               readOnly: true
+            - name: outline-server-tls
+              mountPath: /etc/nginx/certs/outline
+              readOnly: true
+            - name: auth-server-tls
+              mountPath: /etc/nginx/certs/auth
+              readOnly: true
       terminationGracePeriodSeconds: 30
       
       volumes:
@@ -176,6 +182,22 @@ spec:
         - name: openbao-server-tls
           secret:
             secretName: openbao-server-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: outline-server-tls
+          secret:
+            secretName: outline-server-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: auth-server-tls
+          secret:
+            secretName: auth-server-tls
             items:
               - key: tls.crt
                 path: tls.crt

@@ -1,0 +1,169 @@
+# Outline wiki: https://outline.inceptech.ru
+#
+# Вход — только через OIDC-провайдер Authelia (логин/пароль, локальная БД
+# пользователей в secret auth/users_yml). Встроенной пары логин/пароль у
+# Outline нет: он делегирует аутентификацию OIDC, поэтому рядом поднят
+# namespace auth (apps/auth, https://auth.inceptech.ru).
+#
+# Образ: официальный outlinewiki/outline (Docker Hub), версия зафиксирована.
+# Миграции БД запускаются автоматически при старте контейнера.
+# Хранилище файлов — local PVC /var/lib/outline/data (один pod, Recreate).
+apiVersion: v1
+kind: Service
+metadata:
+  name: outline
+  namespace: outline
+  labels:
+    app: outline
+spec:
+  type: ClusterIP
+  selector:
+    app: outline
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+      protocol: TCP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: outline-data
+  namespace: outline
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: local-path
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: outline
+  namespace: outline
+  labels:
+    app: outline
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: outline
+  template:
+    metadata:
+      labels:
+        app: outline
+    spec:
+      containers:
+        - name: outline
+          image: outlinewiki/outline:1.14.1
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: TZ
+              value: Europe/Moscow
+            - name: URL
+              value: https://outline.inceptech.ru
+            - name: PORT
+              value: "3000"
+            - name: WEB_CONCURRENCY
+              value: "1"
+            - name: FORCE_HTTPS
+              value: "true"
+            - name: PROXY_HEADERS_TRUSTED
+              value: "true"
+            # OIDC-провайдер (auth.inceptech.ru) находится в приватной сети
+            # кластера; разрешаем исходящие запросы к приватным диапазонам,
+            # иначе SSRF-защита Outline заблокирует token/userinfo.
+            - name: ALLOWED_PRIVATE_IP_ADDRESSES
+              value: "10.0.0.0/8,192.168.0.0/16"
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: outline-secrets
+                  key: SECRET_KEY
+            - name: UTILS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: outline-secrets
+                  key: UTILS_SECRET
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: outline-secrets
+                  key: DATABASE_URL
+            - name: PGSSLMODE
+              value: disable
+            - name: REDIS_URL
+              value: redis://redis.outline.svc.cluster.local:6379
+            - name: FILE_STORAGE
+              value: local
+            - name: FILE_STORAGE_LOCAL_ROOT_DIR
+              value: /var/lib/outline/data
+            - name: FILE_STORAGE_UPLOAD_MAX_SIZE
+              value: "262144000"
+            # OIDC: ручные эндпоинты Authelia (без discovery на старте).
+            # Callback в Outline: https://outline.inceptech.ru/auth/oidc.callback
+            - name: OIDC_CLIENT_ID
+              value: outline
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: outline-secrets
+                  key: OIDC_CLIENT_SECRET
+            - name: OIDC_AUTH_URI
+              value: https://auth.inceptech.ru/api/oidc/authorization
+            - name: OIDC_TOKEN_URI
+              value: https://auth.inceptech.ru/api/oidc/token
+            - name: OIDC_USERINFO_URI
+              value: https://auth.inceptech.ru/api/oidc/userinfo
+            - name: OIDC_USERNAME_CLAIM
+              value: preferred_username
+            - name: OIDC_DISPLAY_NAME
+              value: Inceptech
+            - name: OIDC_SCOPES
+              value: "openid offline_access profile email"
+            # Не редиректить на провайдера автоматически: нужна кнопка входа
+            # и корректный выход из локальной сессии Outline.
+            - name: OIDC_DISABLE_REDIRECT
+              value: "true"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/outline/data
+          resources:
+            requests:
+              memory: "384Mi"
+              cpu: "100m"
+            limits:
+              memory: "1Gi"
+              cpu: "500m"
+          startupProbe:
+            httpGet:
+              path: /_health
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /_health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: outline-data

@@ -142,6 +142,8 @@ KV keys consumed by the `ExternalSecret`s:
 | `savely`                     | `savely-secret`         | savely            |
 | `displayify`                 | `displayify-secrets`, `displayify-lb-secrets` | displayify, nginx-load-balancer |
 | `regru` (REGRU_USERNAME, REGRU_PASSWORD) | `regru-password` | cert-manager |
+| `outline` (`postgres_password`, `secret_key`, `utils_secret`, `oidc_client_secret`) | `outline-secrets` | outline |
+| `auth` (`session_secret`, `storage_encryption_key`, `jwt_secret`, `oidc_hmac_secret`, `oidc_client_secret_hash`, `oidc_issuer_private_key`, `users_yml`) | `auth-secrets` | auth |
 
 > `regru-password` also exists as a manually created secret in the
 > `cert-manager` namespace — delete it after the KV entry is filled in, or the
@@ -164,6 +166,77 @@ kubectl -n openbao exec -it openbao-0 -- bao kv put secret/siyuan accessAuthCode
 kubectl get clustersecretstore openbao-backend   # Ready=True
 kubectl get externalsecret -A                    # STATUS=SecretSynced, READY=True
 ```
+
+## Outline + Authelia bootstrap
+
+Outline не поддерживает вход по логину/паролю нативно (только внешний
+OIDC/SAML/Slack/Google). Поэтому рядом поднят **Authelia** (`auth` namespace,
+<https://auth.inceptech.ru>) — OIDC-провайдер с локальной базой пользователей
+логин/пароль (`file` backend, argon2id-хэши). Outline подключён к нему как
+OIDC-клиент `outline` (callback: `https://outline.inceptech.ru/auth/oidc.callback`).
+
+DNS нужен для **двух** имён (A → тот же IP, что у `coffeely.inceptech.ru`):
+
+- `outline.inceptech.ru`
+- `auth.inceptech.ru`
+
+Пользователи и пароли лежат в OpenBao `secret/auth` ключом `users_yml`.
+Сброс/смена пароля через веб отключены (файл смонтирован read-only) — пользователи
+редактируются через `bao kv patch`. SMTP не настроен, поэтому приглашения и
+email-уведомления Outline отключены; вход по OIDC работает без почты.
+
+Одноразовая заливка секретов (после появления ArgoCD-приложений `auth` и
+`outline`, до первого входа; `bao kv put` создаёт записи с нуля):
+
+```bash
+OIDC_SECRET=$(openssl rand -hex 32)
+OIDC_HASH=$(docker run --rm --entrypoint authelia authelia/authelia:4.39.28 \
+  crypto hash generate pbkdf2 --password "$OIDC_SECRET" | sed 's/^Digest: //')
+
+read -rsp 'Пароль admin@inceptech.ru: ' ADMIN_PASSWORD; echo
+ADMIN_HASH=$(docker run --rm --entrypoint authelia authelia/authelia:4.39.28 \
+  crypto hash generate argon2 --password "$ADMIN_PASSWORD" | sed 's/^Digest: //')
+USERS_YML=$(printf "users:\n  admin:\n    disabled: false\n    displayname: 'Admin'\n    password: '%s'\n    email: 'admin@inceptech.ru'\n    groups:\n      - 'admins'\n" "$ADMIN_HASH")
+OIDC_KEY=$(openssl genrsa 2048 2>/dev/null)
+
+jq -n \
+  --arg postgres_password "$(openssl rand -hex 24)" \
+  --arg secret_key "$(openssl rand -hex 32)" \
+  --arg utils_secret "$(openssl rand -hex 32)" \
+  --arg oidc_client_secret "$OIDC_SECRET" \
+  '{postgres_password:$postgres_password, secret_key:$secret_key,
+    utils_secret:$utils_secret, oidc_client_secret:$oidc_client_secret}' \
+  | kubectl -n openbao exec -i openbao-0 -- bao kv put secret/outline -
+
+jq -n \
+  --arg session_secret "$(openssl rand -hex 32)" \
+  --arg storage_encryption_key "$(openssl rand -hex 32)" \
+  --arg jwt_secret "$(openssl rand -hex 32)" \
+  --arg oidc_hmac_secret "$(openssl rand -hex 32)" \
+  --arg oidc_client_secret_hash "$OIDC_HASH" \
+  --arg oidc_issuer_private_key "$OIDC_KEY" \
+  --arg users_yml "$USERS_YML" \
+  '{session_secret:$session_secret, storage_encryption_key:$storage_encryption_key,
+    jwt_secret:$jwt_secret, oidc_hmac_secret:$oidc_hmac_secret,
+    oidc_client_secret_hash:$oidc_client_secret_hash,
+    oidc_issuer_private_key:$oidc_issuer_private_key, users_yml:$users_yml}' \
+  | kubectl -n openbao exec -i openbao-0 -- bao kv put secret/auth -
+```
+
+Добавление/смена пароля пользователя:
+
+```bash
+HASH=$(docker run --rm --entrypoint authelia authelia/authelia:4.39.28 \
+  crypto hash generate argon2 --password 'НОВЫЙ_ПАРОЛЬ' | sed 's/^Digest: //')
+kubectl -n openbao exec openbao-0 -- bao kv get -field=users_yml secret/auth > users.yml
+# отредактировать users.yml (добавить пользователя / заменить password)
+jq -Rs '{users_yml: .}' users.yml \
+  | kubectl -n openbao exec -i openbao-0 -- bao kv patch secret/auth -
+```
+
+Authelia подхватывает изменённый `users.yml` автоматически (`watch: true`).
+Первый вошедший через OIDC пользователь становится администратором Outline
+(дальше приглашения — вручную/без почты, либо добавить SMTP в `outline-secrets`).
 
 ## Migrating secrets between OpenBao instances
 

@@ -1,0 +1,14 @@
+# SQLite-база Authelia (OIDC-сессии/согласия) + файл уведомлений.
+# Один pod, Recreate; local-path.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: authelia-data
+  namespace: auth
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: local-path

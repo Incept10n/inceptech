@@ -1,0 +1,110 @@
+# Authelia — OIDC-провайдер для Outline (логин + пароль).
+#
+# Пользователи лежат в secret/auth -> users_yml (файл /config/secrets/users.yml).
+# Секреты подставляются template-фильтром Authelia при старте
+# (X_AUTHELIA_CONFIG_FILTERS=template) из смонтированных файлов в
+# /config/secrets/* — в git секретов нет.
+#
+# Пароль меняется/добавляется редактированием users_yml в OpenBao (см. README).
+# Сброс/смена пароля через веб отключены: файл users.yml смонтирован read-only.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authelia-config
+  namespace: auth
+data:
+  configuration.yml: |
+    theme: 'auto'
+
+    server:
+      address: 'tcp://:9091/'
+
+    log:
+      level: 'info'
+
+    # В кластере UDP/123 может быть недоступен; время на нодах синхронизировано.
+    ntp:
+      disable_startup_check: true
+
+    authentication_backend:
+      file:
+        path: '/config/secrets/users.yml'
+        watch: true
+      password_reset:
+        disable: true
+      password_change:
+        disable: true
+
+    access_control:
+      default_policy: 'one_factor'
+
+    session:
+      secret: '{{ secret "/config/secrets/session_secret" }}'
+      name: 'authelia_session'
+      same_site: 'lax'
+      inactivity: '1h'
+      expiration: '1h'
+      remember_me: '1M'
+      cookies:
+        - domain: 'auth.inceptech.ru'
+          authelia_url: 'https://auth.inceptech.ru'
+          name: 'authelia_session'
+          same_site: 'lax'
+          inactivity: '1h'
+          expiration: '1h'
+          remember_me: '1M'
+
+    storage:
+      encryption_key: '{{ secret "/config/secrets/storage_encryption_key" }}'
+      local:
+        path: '/data/db.sqlite3'
+
+    notifier:
+      filesystem:
+        filename: '/data/notification.txt'
+
+    identity_validation:
+      reset_password:
+        jwt_secret: '{{ secret "/config/secrets/jwt_secret" }}'
+
+    # Только per-user бан: за nginx IP клиента не виден (Authelia 4.39 не
+    # умеет trusted_proxies), режим 'ip' банил бы всех разом.
+    regulation:
+      modes:
+        - 'user'
+      max_retries: 5
+      find_time: '5m'
+      ban_time: '15m'
+
+    identity_providers:
+      oidc:
+        hmac_secret: '{{ secret "/config/secrets/oidc_hmac_secret" }}'
+        jwks:
+          - key_id: 'outline'
+            algorithm: 'RS256'
+            use: 'sig'
+            key: |
+              {{- fileContent "/config/secrets/oidc_issuer_private_key" | nindent 14 }}
+        clients:
+          - client_id: 'outline'
+            client_name: 'Outline'
+            client_secret: '{{ secret "/config/secrets/oidc_client_secret_hash" }}'
+            public: false
+            authorization_policy: 'one_factor'
+            consent_mode: 'implicit'
+            require_pkce: false
+            redirect_uris:
+              - 'https://outline.inceptech.ru/auth/oidc.callback'
+            scopes:
+              - 'openid'
+              - 'offline_access'
+              - 'profile'
+              - 'email'
+            response_types:
+              - 'code'
+            grant_types:
+              - 'authorization_code'
+              - 'refresh_token'
+            access_token_signed_response_alg: 'none'
+            userinfo_signed_response_alg: 'none'
+            token_endpoint_auth_method: 'client_secret_post'
