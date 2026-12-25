@@ -251,30 +251,32 @@ Outline (`collections.export_all`, формат `outline-markdown`): zip с `.md
 (включая приватные при `includePrivate: true`), но **не** включает личные и
 архивные коллекции. `pg_dump` не делается — это бэкап только контента.
 
-Объект кладётся в `s3://<bucket>/<prefix>/<YYYY-MM-DD>/outline-markdown-<YYYY-MM-DD>.zip`
-(`prefix` по умолчанию `outline`). После успешной загрузки и проверки размера
-объекта джоба удаляет FileOperation из Outline, чтобы zip не занимал PVC
-`outline-data`. Срок хранения старых бэкапов настраивается lifecycle-правилом
-бакета.
+Объект кладётся в
+`s3://backup-inceptech/outline/<YYYY-MM-DD>/outline-markdown-<YYYY-MM-DD>.zip`
+(бакет `backup-inceptech`, папка `outline`). После успешной загрузки и проверки
+размера объекта джоба удаляет FileOperation из Outline, чтобы zip не занимал
+PVC `outline-data`. Срок хранения старых бэкапов настраивается
+lifecycle-правилом бакета.
 
-Разовая настройка:
+Настройка:
 
-1. Создать приватный бакет в Yandex Object Storage (`ru-central1`) и выдать
-   сервисному аккаунту права на запись/чтение объектов в нём (например,
-   роль `storage.admin` на бакет).
-2. Создать админский API-ключ в Outline: **Settings → API & Access → New API
-   key**.
-3. Заполнить реальные значения в OpenBao (сейчас там заглушки `REPLACE_ME_*`):
+- Бакет `backup-inceptech` (`ru-central1`), сервисному аккаунту выдана роль на
+  запись/чтение объектов (например, `storage.admin` на бакет).
+- `outline_api_token` в OpenBao — админский API-ключ Outline (не пароль
+  пользователя). Создан ключ `outline-md-backup` для пользователя `Admin`;
+  при необходимости его можно отозвать/пересоздать в Outline: **Settings →
+  API & Access → New API key**, затем:
 
-   ```bash
-   kubectl -n openbao exec openbao-0 -- bao kv patch secret/outline \
-     outline_api_token='...' \
-     yandex_s3_access_key_id='...' \
-     yandex_s3_secret_access_key='...'
-   ```
+  ```bash
+  kubectl -n openbao exec openbao-0 -- bao kv patch secret/outline \
+    outline_api_token='<новый токен>'
+  ```
 
-4. Указать имя бакета в `apps/outline/backup-cronjob.yaml` (`S3_BUCKET`,
-   сейчас `REPLACE_ME_YANDEX_BUCKET`), закоммитить и дождаться sync ArgoCD.
+- `yandex_s3_access_key_id` и `yandex_s3_secret_access_key` в OpenBao —
+  статический ключ сервисного аккаунта Yandex Cloud.
+
+Всё это уже применено: ExternalSecret `outline-backup-secret` синхронизирует
+ключи в Secret, CronJob `outline-md-backup` создан ArgoCD.
 
 Проверка вручную:
 

@@ -17,12 +17,10 @@
 # Secrets come from OpenBao `secret/outline` via ExternalSecret
 # `outline-backup-secret` (see backup-externalsecret.yaml).
 #
-# TODO before first run:
-#   - fill `outline_api_token`, `yandex_s3_access_key_id`,
-#     `yandex_s3_secret_access_key` in OpenBao (currently REPLACE_ME_*);
-#   - set S3_BUCKET below (currently REPLACE_ME_YANDEX_BUCKET) to the real
-#     Yandex Object Storage bucket name. The service account needs write/read
-#     access to that bucket (e.g. bucket-level role `storage.admin`).
+# Destination: s3://backup-inceptech/outline/<YYYY-MM-DD>/outline-markdown-<YYYY-MM-DD>.zip
+# (bucket `backup-inceptech`, folder `outline`). The Yandex Cloud service
+# account needs write/read access to the bucket (e.g. bucket-level role
+# `storage.admin`).
 #
 # The bucket lifecycle (retention) is not managed here — configure it on the
 # bucket/prefix if old dailies should expire automatically.
@@ -226,9 +224,10 @@ spec:
                       key: OUTLINE_API_TOKEN
                 - name: S3_ENDPOINT_URL
                   value: https://storage.yandexcloud.net
-                # TODO: real bucket name (private bucket in Yandex Object Storage).
+                # Yandex Object Storage bucket; backups go to folder `outline/`
+                # (see S3_PREFIX below).
                 - name: S3_BUCKET
-                  value: REPLACE_ME_YANDEX_BUCKET
+                  value: backup-inceptech
                 - name: S3_PREFIX
                   value: outline
                 - name: AWS_DEFAULT_REGION
