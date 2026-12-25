@@ -5,7 +5,8 @@
 # (X_AUTHELIA_CONFIG_FILTERS=template) из смонтированных файлов в
 # /config/secrets/* — в git секретов нет.
 #
-# Пароль меняется/добавляется редактированием users_yml в OpenBao (см. README).
+# Пароль меняется/добавляется редактированием users_yml в OpenBao (см. README),
+# после чего deployment/authelia нужно перезапустить (rollout restart).
 # Сброс/смена пароля через веб отключены: файл users.yml смонтирован read-only.
 apiVersion: v1
 kind: ConfigMap
@@ -29,7 +30,9 @@ data:
     authentication_backend:
       file:
         path: '/config/secrets/users.yml'
-        watch: true
+        # На ноде исчерпан лимит inotify-инстансов (общий root на все поды);
+        # fsnotify падает с "couldn't initialize inotify: too many open files".
+        watch: false
       password_reset:
         disable: true
       password_change:

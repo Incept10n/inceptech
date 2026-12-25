@@ -234,9 +234,11 @@ jq -Rs '{users_yml: .}' users.yml \
   | kubectl -n openbao exec -i openbao-0 -- bao kv patch secret/auth -
 ```
 
-Authelia подхватывает изменённый `users.yml` автоматически (`watch: true`).
-Первый вошедший через OIDC пользователь становится администратором Outline
-(дальше приглашения — вручную/без почты, либо добавить SMTP в `outline-secrets`).
+После изменения `users.yml` перезапусти Authelia (`kubectl -n auth rollout restart
+deployment/authelia`): `watch` выключен, потому что на ноде исчерпан лимит
+inotify-инстансов. Первый вошедший через OIDC пользователь становится
+администратором Outline (дальше приглашения — вручную/без почты, либо добавить
+SMTP в `outline-secrets`).
 
 ## Migrating secrets between OpenBao instances
 
