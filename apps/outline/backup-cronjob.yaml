@@ -1,0 +1,267 @@
+# Daily Markdown backup of the Outline workspace to Yandex Object Storage.
+#
+# Export is Outline's built-in workspace export (`collections.export_all`,
+# format `outline-markdown`): a zip with a .md file per document (collection /
+# folder hierarchy preserved), attachments, and relative internal links.
+# Personal collections and archived collections are NOT included — that is the
+# native behaviour of the workspace export.
+#
+# Flow:
+#   1. POST /api/collections.export_all -> fileOperation id
+#   2. poll /api/fileOperations.info until state=complete
+#   3. download zip via /api/fileOperations.redirect (signed URL redirect)
+#   4. verify zip integrity + at least one .md, upload to S3:
+#        s3://<bucket>/<prefix>/<YYYY-MM-DD>/outline-markdown-<YYYY-MM-DD>.zip
+#   5. verify object size, delete the FileOperation (frees the Outline PVC)
+#
+# Secrets come from OpenBao `secret/outline` via ExternalSecret
+# `outline-backup-secret` (see backup-externalsecret.yaml).
+#
+# TODO before first run:
+#   - fill `outline_api_token`, `yandex_s3_access_key_id`,
+#     `yandex_s3_secret_access_key` in OpenBao (currently REPLACE_ME_*);
+#   - set S3_BUCKET below (currently REPLACE_ME_YANDEX_BUCKET) to the real
+#     Yandex Object Storage bucket name. The service account needs write/read
+#     access to that bucket (e.g. bucket-level role `storage.admin`).
+#
+# The bucket lifecycle (retention) is not managed here — configure it on the
+# bucket/prefix if old dailies should expire automatically.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: outline-backup-script
+  namespace: outline
+  labels:
+    app: outline-md-backup
+    app.kubernetes.io/part-of: outline
+data:
+  backup.sh: |
+    #!/bin/sh
+    # Daily Markdown backup of the Outline workspace to Yandex Object Storage.
+    #
+    # Outline API is called through the in-cluster Service
+    # (outline.outline.svc:3000) with X-Forwarded-Proto: https: Outline has
+    # FORCE_HTTPS=true and PROXY_HEADERS_TRUSTED=true, so the request passes
+    # the HTTPS redirect without going through the public ingress/hairpin.
+    # The signed download URL returned by fileOperations.redirect points at
+    # env.URL (https://outline.inceptech.ru); only its path+query is used and
+    # fetched from the same in-cluster Service.
+
+    set -eu
+
+    : "${OUTLINE_API_BASE:=http://outline.outline.svc.cluster.local:3000}"
+    : "${OUTLINE_API_TOKEN:?OUTLINE_API_TOKEN is required}"
+    : "${S3_ENDPOINT_URL:=https://storage.yandexcloud.net}"
+    : "${S3_BUCKET:?S3_BUCKET is required}"
+    : "${S3_PREFIX:=outline}"
+    : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+    : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+    : "${AWS_DEFAULT_REGION:=ru-central1}"
+
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+
+    case "$S3_BUCKET" in
+      REPLACE_ME*|CHANGE_ME*)
+        echo "S3_BUCKET is still a placeholder: $S3_BUCKET" >&2
+        exit 1
+        ;;
+    esac
+    case "$OUTLINE_API_TOKEN" in
+      REPLACE_ME*|CHANGE_ME*)
+        echo "OUTLINE_API_TOKEN is still a placeholder" >&2
+        exit 1
+        ;;
+    esac
+
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+
+    api() {
+      method=$1
+      path=$2
+      body=${3:-}
+      if [ -n "$body" ]; then
+        curl -sS --fail-with-body -X "$method" "$OUTLINE_API_BASE$path" \
+          -H "Authorization: Bearer $OUTLINE_API_TOKEN" \
+          -H "X-Forwarded-Proto: https" \
+          -H "Content-Type: application/json" \
+          --data "$body"
+      else
+        curl -sS --fail-with-body -X "$method" "$OUTLINE_API_BASE$path" \
+          -H "Authorization: Bearer $OUTLINE_API_TOKEN" \
+          -H "X-Forwarded-Proto: https"
+      fi
+    }
+
+    echo "==> requesting Outline workspace export"
+    RESP=$(api POST /api/collections.export_all \
+      '{"format":"outline-markdown","includeAttachments":true,"includePrivate":true}')
+    OP_ID=$(printf '%s' "$RESP" | jq -r '.data.fileOperation.id // empty')
+    if [ -z "$OP_ID" ]; then
+      echo "unexpected export response: $RESP" >&2
+      exit 1
+    fi
+    echo "    fileOperation: $OP_ID"
+
+    echo "==> waiting for export to complete"
+    STATE=""
+    WAIT=0
+    MAX_WAIT=1800
+    while [ "$WAIT" -lt "$MAX_WAIT" ]; do
+      INFO=$(api POST /api/fileOperations.info "$(printf '{"id":"%s"}' "$OP_ID")")
+      STATE=$(printf '%s' "$INFO" | jq -r '.data.state // empty')
+      case "$STATE" in
+        complete) break ;;
+        error|expired)
+          ERR=$(printf '%s' "$INFO" | jq -r '.data.error // "unknown error"')
+          echo "export failed: state=$STATE error=$ERR" >&2
+          exit 1
+          ;;
+      esac
+      sleep 5
+      WAIT=$((WAIT + 5))
+    done
+    if [ "$STATE" != "complete" ]; then
+      echo "timed out waiting for export (state=$STATE)" >&2
+      exit 1
+    fi
+
+    echo "==> downloading export"
+    HEADERS="$WORK/redirect.headers"
+    curl -sS -o /dev/null -D "$HEADERS" \
+      -H "Authorization: Bearer $OUTLINE_API_TOKEN" \
+      -H "X-Forwarded-Proto: https" \
+      "$OUTLINE_API_BASE/api/fileOperations.redirect?id=$OP_ID"
+    LOCATION=$(tr -d '\r' < "$HEADERS" | awk 'tolower($1) == "location:" { print $2; exit }')
+    if [ -z "$LOCATION" ]; then
+      echo "no redirect location from fileOperations.redirect:" >&2
+      cat "$HEADERS" >&2
+      exit 1
+    fi
+    # Location is https://outline.inceptech.ru/api/files.get?sig=... — keep only
+    # path+query, the signature is already in the query string.
+    DOWNLOAD_PATH=$(printf '%s' "$LOCATION" | sed -E 's#^https?://[^/]+##')
+    ZIP="$WORK/outline-markdown.zip"
+    curl -sS --fail-with-body -o "$ZIP" \
+      -H "X-Forwarded-Proto: https" \
+      "$OUTLINE_API_BASE$DOWNLOAD_PATH"
+
+    echo "==> validating archive"
+    unzip -tq "$ZIP" >/dev/null
+    MD_COUNT=$(unzip -Z1 "$ZIP" | grep -c '\.md$' || true)
+    if [ "$MD_COUNT" -eq 0 ]; then
+      echo "export contains no .md files, refusing to upload" >&2
+      exit 1
+    fi
+    ZIP_SIZE=$(wc -c < "$ZIP" | tr -d ' ')
+    echo "    ok: $MD_COUNT markdown files, $(du -h "$ZIP" | cut -f1)"
+
+    DATE=$(date -u +%F)
+    KEY="${S3_PREFIX%/}/${DATE}/outline-markdown-${DATE}.zip"
+    DEST="s3://${S3_BUCKET}/${KEY}"
+    echo "==> uploading $DEST"
+    aws --endpoint-url "$S3_ENDPOINT_URL" s3 cp "$ZIP" "$DEST" --only-show-errors
+
+    REMOTE_SIZE=$(aws --endpoint-url "$S3_ENDPOINT_URL" s3api head-object \
+      --bucket "$S3_BUCKET" --key "$KEY" --query ContentLength --output text 2>/dev/null || true)
+    if [ "$REMOTE_SIZE" != "$ZIP_SIZE" ]; then
+      echo "upload verification failed: remote size '$REMOTE_SIZE' != local '$ZIP_SIZE'" >&2
+      exit 1
+    fi
+    echo "    uploaded and verified ($ZIP_SIZE bytes)"
+
+    echo "==> deleting export file from Outline storage"
+    if ! DELETE_RESP=$(api POST /api/fileOperations.delete "$(printf '{"id":"%s"}' "$OP_ID")"); then
+      echo "warning: failed to delete fileOperation $OP_ID: $DELETE_RESP" >&2
+    fi
+
+    echo "backup complete: $DEST"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: outline-md-backup
+  namespace: outline
+  labels:
+    app: outline-md-backup
+    app.kubernetes.io/part-of: outline
+spec:
+  # Daily at 04:00 MSK — after the low-traffic night, before the workday.
+  schedule: "0 4 * * *"
+  timeZone: Europe/Moscow
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # Keep finished pods briefly: their logs are the only record of what the
+      # backup did.
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: outline-md-backup
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: backup
+              # Tools are installed at start: the inceptech repo has no image
+              # build pipeline, and this keeps the job free of a custom image.
+              image: alpine:3.22
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec"]
+              args:
+                - apk add --no-cache -q curl jq unzip aws-cli >/dev/null && exec /scripts/backup.sh
+              env:
+                # ClusterIP Service of Outline; X-Forwarded-Proto: https in the
+                # script satisfies FORCE_HTTPS=true without public ingress.
+                - name: OUTLINE_API_BASE
+                  value: http://outline.outline.svc.cluster.local:3000
+                - name: OUTLINE_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: outline-backup-secret
+                      key: OUTLINE_API_TOKEN
+                - name: S3_ENDPOINT_URL
+                  value: https://storage.yandexcloud.net
+                # TODO: real bucket name (private bucket in Yandex Object Storage).
+                - name: S3_BUCKET
+                  value: REPLACE_ME_YANDEX_BUCKET
+                - name: S3_PREFIX
+                  value: outline
+                - name: AWS_DEFAULT_REGION
+                  value: ru-central1
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: outline-backup-secret
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: outline-backup-secret
+                      key: AWS_SECRET_ACCESS_KEY
+                # AWS CLI 2.23+ sends CRC checksum headers by default, which some
+                # S3-compatible storages reject; request them only when required.
+                - name: AWS_REQUEST_CHECKSUM_CALCULATION
+                  value: when_required
+                - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+                  value: when_required
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+              resources:
+                requests:
+                  memory: "128Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "512Mi"
+                  cpu: "500m"
+          volumes:
+            - name: script
+              configMap:
+                name: outline-backup-script
+                defaultMode: 0555

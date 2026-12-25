@@ -143,6 +143,7 @@ KV keys consumed by the `ExternalSecret`s:
 | `displayify`                 | `displayify-secrets`, `displayify-lb-secrets` | displayify, nginx-load-balancer |
 | `regru` (REGRU_USERNAME, REGRU_PASSWORD) | `regru-password` | cert-manager |
 | `outline` (`postgres_password`, `secret_key`, `utils_secret`, `oidc_client_secret`) | `outline-secrets` | outline |
+| `outline` (`outline_api_token`, `yandex_s3_access_key_id`, `yandex_s3_secret_access_key`) | `outline-backup-secret` | outline |
 | `auth` (`session_secret`, `storage_encryption_key`, `jwt_secret`, `oidc_hmac_secret`, `oidc_client_secret_hash`, `oidc_issuer_private_key`, `users_yml`) | `auth-secrets` | auth |
 
 > `regru-password` also exists as a manually created secret in the
@@ -239,6 +240,48 @@ deployment/authelia`): `watch` выключен, потому что на нод
 inotify-инстансов. Первый вошедший через OIDC пользователь становится
 администратором Outline (дальше приглашения — вручную/без почты, либо добавить
 SMTP в `outline-secrets`).
+
+## Бэкап Outline в Markdown (Yandex Object Storage)
+
+`apps/outline/backup-cronjob.yaml` — CronJob `outline-md-backup` (namespace
+`outline`, ежедневно 04:00 МСК). Он вызывает штатный экспорт всего воркспейса
+Outline (`collections.export_all`, формат `outline-markdown`): zip с `.md` на
+каждый документ (иерархия коллекций/папок сохранена), вложениями и
+относительными внутренними ссылками. Экспорт включает все обычные коллекции
+(включая приватные при `includePrivate: true`), но **не** включает личные и
+архивные коллекции. `pg_dump` не делается — это бэкап только контента.
+
+Объект кладётся в `s3://<bucket>/<prefix>/<YYYY-MM-DD>/outline-markdown-<YYYY-MM-DD>.zip`
+(`prefix` по умолчанию `outline`). После успешной загрузки и проверки размера
+объекта джоба удаляет FileOperation из Outline, чтобы zip не занимал PVC
+`outline-data`. Срок хранения старых бэкапов настраивается lifecycle-правилом
+бакета.
+
+Разовая настройка:
+
+1. Создать приватный бакет в Yandex Object Storage (`ru-central1`) и выдать
+   сервисному аккаунту права на запись/чтение объектов в нём (например,
+   роль `storage.admin` на бакет).
+2. Создать админский API-ключ в Outline: **Settings → API & Access → New API
+   key**.
+3. Заполнить реальные значения в OpenBao (сейчас там заглушки `REPLACE_ME_*`):
+
+   ```bash
+   kubectl -n openbao exec openbao-0 -- bao kv patch secret/outline \
+     outline_api_token='...' \
+     yandex_s3_access_key_id='...' \
+     yandex_s3_secret_access_key='...'
+   ```
+
+4. Указать имя бакета в `apps/outline/backup-cronjob.yaml` (`S3_BUCKET`,
+   сейчас `REPLACE_ME_YANDEX_BUCKET`), закоммитить и дождаться sync ArgoCD.
+
+Проверка вручную:
+
+```bash
+kubectl -n outline create job --from=cronjob/outline-md-backup outline-md-backup-manual
+kubectl -n outline logs job/outline-md-backup-manual
+```
 
 ## Migrating secrets between OpenBao instances
 
