@@ -36,10 +36,17 @@ spec:
       labels:
         app: authelia
     spec:
+      # Kubernetes инжектит env AUTHELIA_PORT/AUTHELIA_SERVICE_* для Service
+      # `authelia`; Authelia парсит всё с префиксом AUTHELIA_ как конфиг и
+      # падает на коллизии с server.address. Отключаем service links.
+      enableServiceLinks: false
       containers:
         - name: authelia
           image: authelia/authelia:4.39.28
           imagePullPolicy: Always
+          # Запускаем бинарь напрямую, минуя entrypoint.sh: он делает
+          # chown -R /config, а секреты смонтированы read-only.
+          command: ["authelia"]
           ports:
             - name: http
               containerPort: 9091
