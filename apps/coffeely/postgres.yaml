@@ -1,5 +1,6 @@
-# Postgres пилота: один под, local-path, бэкап — deploy/backup.sh на хосте
-# (или cronjob позже). Для 1 точки этого хватает; HA — после первых денег.
+# Postgres пилота: один под, local-path, бэкап — CronJob coffeely-db-backup
+# (backup-cronjob.yaml) ежедневно в 04:00 МСК в Yandex Object Storage.
+# Для 1 точки этого хватает; HA — после первых денег.
 apiVersion: v1
 kind: Service
 metadata:

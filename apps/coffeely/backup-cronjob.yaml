@@ -1,0 +1,196 @@
+# Ежедневный бэкап Postgres coffeely в Yandex Object Storage.
+#
+# Flow:
+#   1. pg_dump базы coffeely через Service postgres.coffeely.svc (сеть кластера,
+#      наружу порт БД не публикуется)
+#   2. проверка дампа (непустой, есть маркер завершения pg_dump), gzip и
+#      проверка целостности архива (gzip -t)
+#   3. загрузка в S3:
+#        s3://<bucket>/<prefix>/<YYYY-MM-DD>/coffeely-<YYYY-MM-DD>.sql.gz
+#   4. проверка размера объекта в S3
+#
+# Пароль БД берётся из `coffeely-secrets` (ключ POSTGRES_PASSWORD), ключи S3 —
+# из OpenBao `secret/coffeely-backup` через ExternalSecret
+# `coffeely-backup-secret` (см. backup-externalsecret.yaml). S3-ключи лежат
+# отдельно, чтобы backend их не получал.
+#
+# Назначение: s3://backup-inceptech/coffeely/<YYYY-MM-DD>/coffeely-<YYYY-MM-DD>.sql.gz
+# (бакет `backup-inceptech`, папка `coffeely`). Сервисному аккаунту Yandex Cloud
+# нужны права на запись/чтение объектов бакета (например, `storage.admin` на
+# бакет).
+#
+# Ротация (срок хранения) настраивается lifecycle-правилом бакета на префикс
+# `coffeely/` — здесь не управляется.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coffeely-backup-script
+  namespace: coffeely
+  labels:
+    app: coffeely-db-backup
+    app.kubernetes.io/part-of: coffeely
+data:
+  backup.sh: |
+    #!/bin/sh
+    # Ежедневный pg_dump базы coffeely в Yandex Object Storage.
+
+    set -eu
+
+    : "${PGHOST:=postgres.coffeely.svc.cluster.local}"
+    : "${PGPORT:=5432}"
+    : "${PGUSER:=coffeely}"
+    : "${PGDATABASE:=coffeely}"
+    : "${PGPASSWORD:?PGPASSWORD is required}"
+    : "${S3_ENDPOINT_URL:=https://storage.yandexcloud.net}"
+    : "${S3_BUCKET:?S3_BUCKET is required}"
+    : "${S3_PREFIX:=coffeely}"
+    : "${AWS_ACCESS_KEY_ID:?AWS_ACCESS_KEY_ID is required}"
+    : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
+    : "${AWS_DEFAULT_REGION:=ru-central1}"
+
+    export PGPASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+
+    case "$S3_BUCKET" in
+      REPLACE_ME*|CHANGE_ME*)
+        echo "S3_BUCKET is still a placeholder: $S3_BUCKET" >&2
+        exit 1
+        ;;
+    esac
+
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+
+    DATE=$(date -u +%F)
+    STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+    RAW="${WORK}/coffeely-${STAMP}.sql"
+    FILE="${WORK}/coffeely-${STAMP}.sql.gz"
+
+    echo "==> pg_dump ${PGDATABASE}@${PGHOST}:${PGPORT}"
+    pg_dump -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
+      --no-owner -f "$RAW"
+
+    # Пустой или оборванный дамп хуже отсутствия бэкапа.
+    if [ ! -s "$RAW" ]; then
+      echo "dump is empty" >&2
+      exit 1
+    fi
+    if ! grep -q 'PostgreSQL database dump complete' "$RAW"; then
+      echo "dump is incomplete (no completion marker)" >&2
+      exit 1
+    fi
+
+    RAW_SIZE=$(wc -c < "$RAW" | tr -d ' ')
+    gzip -9 -c "$RAW" > "$FILE"
+    rm -f "$RAW"
+    if [ ! -s "$FILE" ] || ! gzip -t "$FILE"; then
+      echo "gzip archive is corrupted: $FILE" >&2
+      exit 1
+    fi
+    FILE_SIZE=$(wc -c < "$FILE" | tr -d ' ')
+    echo "    ok: $RAW_SIZE bytes raw -> $FILE_SIZE bytes gz"
+
+    KEY="${S3_PREFIX%/}/${DATE}/coffeely-${DATE}.sql.gz"
+    DEST="s3://${S3_BUCKET}/${KEY}"
+    echo "==> uploading $DEST"
+    aws --endpoint-url "$S3_ENDPOINT_URL" s3 cp "$FILE" "$DEST" --only-show-errors
+
+    REMOTE_SIZE=$(aws --endpoint-url "$S3_ENDPOINT_URL" s3api head-object \
+      --bucket "$S3_BUCKET" --key "$KEY" --query ContentLength --output text 2>/dev/null || true)
+    if [ "$REMOTE_SIZE" != "$FILE_SIZE" ]; then
+      echo "upload verification failed: remote size '$REMOTE_SIZE' != local '$FILE_SIZE'" >&2
+      exit 1
+    fi
+    echo "    uploaded and verified ($FILE_SIZE bytes)"
+
+    echo "backup complete: $DEST"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: coffeely-db-backup
+  namespace: coffeely
+  labels:
+    app: coffeely-db-backup
+    app.kubernetes.io/part-of: coffeely
+spec:
+  # Ежедневно в 04:00 МСК — ночью, после низкой нагрузки и до утреннего пика.
+  schedule: "0 4 * * *"
+  timeZone: Europe/Moscow
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # Логи подов — единственный след того, что делал бэкап.
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: coffeely-db-backup
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: backup
+              # Клиент pg_dump 17 (как сервер postgres:17) и aws-cli ставятся
+              # на старте: своего образа под бэкап нет, как у outline.
+              image: alpine:3.22
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec"]
+              args:
+                - apk add --no-cache -q postgresql17-client aws-cli gzip >/dev/null && exec /scripts/backup.sh
+              env:
+                - name: PGHOST
+                  value: postgres.coffeely.svc.cluster.local
+                - name: PGPORT
+                  value: "5432"
+                - name: PGUSER
+                  value: coffeely
+                - name: PGDATABASE
+                  value: coffeely
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: coffeely-secrets
+                      key: POSTGRES_PASSWORD
+                - name: S3_ENDPOINT_URL
+                  value: https://storage.yandexcloud.net
+                - name: S3_BUCKET
+                  value: backup-inceptech
+                - name: S3_PREFIX
+                  value: coffeely
+                - name: AWS_DEFAULT_REGION
+                  value: ru-central1
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: coffeely-backup-secret
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: coffeely-backup-secret
+                      key: AWS_SECRET_ACCESS_KEY
+                # AWS CLI 2.23+ по умолчанию шлёт CRC-заголовки, которые
+                # некоторые S3-совместимые хранилища отклоняют.
+                - name: AWS_REQUEST_CHECKSUM_CALCULATION
+                  value: when_required
+                - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+                  value: when_required
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+              resources:
+                requests:
+                  memory: "128Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "512Mi"
+                  cpu: "500m"
+          volumes:
+            - name: script
+              configMap:
+                name: coffeely-backup-script
+                defaultMode: 0555

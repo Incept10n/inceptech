@@ -142,6 +142,7 @@ KV keys consumed by the `ExternalSecret`s:
 | `regru` (REGRU_USERNAME, REGRU_PASSWORD) | `regru-password` | cert-manager |
 | `outline` (`postgres_password`, `secret_key`, `utils_secret`, `oidc_client_secret`) | `outline-secrets` | outline |
 | `outline` (`outline_api_token`, `yandex_s3_access_key_id`, `yandex_s3_secret_access_key`) | `outline-backup-secret` | outline |
+| `coffeely-backup` (`yandex_s3_access_key_id`, `yandex_s3_secret_access_key`) | `coffeely-backup-secret` | coffeely |
 | `auth` (`session_secret`, `storage_encryption_key`, `jwt_secret`, `oidc_hmac_secret`, `oidc_client_secret_hash`, `oidc_issuer_private_key`, `users_yml`) | `auth-secrets` | auth |
 
 > `regru-password` also exists as a manually created secret in the
@@ -277,6 +278,60 @@ lifecycle-правилом бакета.
 ```bash
 kubectl -n outline create job --from=cronjob/outline-md-backup outline-md-backup-manual
 kubectl -n outline logs job/outline-md-backup-manual
+```
+
+## Бэкап Postgres coffeely в Yandex Object Storage
+
+`apps/coffeely/backup-cronjob.yaml` — ConfigMap `coffeely-backup-script` и
+CronJob `coffeely-db-backup` (namespace `coffeely`, ежедневно 04:00 МСК). Джоба
+делает `pg_dump` базы `coffeely` (клиент PostgreSQL 17 через сервис
+`postgres.coffeely.svc.cluster.local`), проверяет, что дамп непустой и содержит
+маркер завершения `pg_dump`, сжимает gzip и проверяет архив `gzip -t`, затем
+загружает его в бакет `backup-inceptech`:
+
+`s3://backup-inceptech/coffeely/<YYYY-MM-DD>/coffeely-<YYYY-MM-DD>.sql.gz`
+
+Сразу после загрузки сверяется размер объекта в S3 с локальным. Пароль БД
+берётся из существующего Secret `coffeely-secrets` (`POSTGRES_PASSWORD`), а
+ключи S3 — из отдельного Secret `coffeely-backup-secret`
+(`apps/coffeely/backup-externalsecret.yaml`), который синхронизируется из
+OpenBao `secret/coffeely-backup`; backend к S3-ключам доступа не получает.
+
+Настройка:
+
+- Бакет `backup-inceptech` (`ru-central1`) уже используется бэкапом Outline;
+  сервисному аккаунту Yandex Cloud нужны права на запись/чтение (например,
+  `storage.admin` на бакет).
+- Завести ключи в OpenBao (можно скопировать значения из `secret/outline`, где
+  уже лежит ключ сервисного аккаунта):
+
+  ```bash
+  kubectl -n openbao exec openbao-0 -- sh -c '
+    AK=$(bao kv get -field=yandex_s3_access_key_id secret/outline)
+    SK=$(bao kv get -field=yandex_s3_secret_access_key secret/outline)
+    bao kv put secret/coffeely-backup \
+      yandex_s3_access_key_id="$AK" yandex_s3_secret_access_key="$SK"
+  '
+  ```
+
+- Срок хранения старых дампов настраивается lifecycle-правилом бакета на
+  префикс `coffeely/` (здесь не управляется).
+
+Проверка вручную:
+
+```bash
+kubectl -n coffeely create job --from=cronjob/coffeely-db-backup coffeely-db-backup-manual
+kubectl -n coffeely logs -f job/coffeely-db-backup-manual
+```
+
+Восстановление (дамп содержит `CREATE TABLE` без `DROP` — восстанавливать в
+пустую БД или предварительно пересоздать базу):
+
+```bash
+kubectl -n coffeely exec -i postgres-0 -- psql -U coffeely -d coffeely \
+  < <(aws --endpoint-url https://storage.yandexcloud.net s3 cp \
+       s3://backup-inceptech/coffeely/<YYYY-MM-DD>/coffeely-<YYYY-MM-DD>.sql.gz - \
+       | gunzip -c)
 ```
 
 ## Migrating secrets between OpenBao instances
