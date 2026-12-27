@@ -7,8 +7,7 @@ application code.
   `Application` per top-level `apps/*.yaml` (`include: '*.yaml'`, no recursion).
 - `apps/<name>/` — manifests and/or Helm values for one service.
 - `apps/<name>.yaml` — its ArgoCD `Application` wrapper.
-- Sync policy is automated (`prune: true`, `selfHeal: true`) for every app
-  **except** `siyuan-app.yaml` (`prune: false` — intentional, do not "fix").
+- Sync policy is automated (`prune: true`, `selfHeal: true`) for every app.
 
 ## Secrets architecture
 
@@ -136,7 +135,6 @@ KV keys consumed by the `ExternalSecret`s:
 
 | KV key (`secret/data/…`)     | ExternalSecret          | Namespace         |
 |------------------------------|-------------------------|-------------------|
-| `siyuan` (accessAuthCode)    | `siyuan-secrets`        | siyuan            |
 | `watchly-api` (api-key)      | `watchly-api-secret`    | watchly           |
 | `watchly-3d-models`          | `watchly-3d-models-secret` | watchly-3d-models |
 | `savely`                     | `savely-secret`         | savely            |
@@ -156,10 +154,6 @@ KV keys consumed by the `ExternalSecret`s:
 > `dataFrom.extract`, so every key under KV `secret/regru` (e.g.
 > `REGRU_USERNAME`, `REGRU_PASSWORD`) lands in the secret automatically —
 > no manifest change is needed when adding a key.
-
-```bash
-kubectl -n openbao exec -it openbao-0 -- bao kv put secret/siyuan accessAuthCode="..."
-```
 
 ### 8. Verify
 
