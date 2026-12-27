@@ -8,6 +8,12 @@ metadata:
     argocd.argoproj.io/instance: nginx-load-balancer
 spec:
   type: NodePort
+  # Local, а не Cluster: при Cluster kube-proxy делает SNAT источника в IP узла
+  # (192.168.50.12), и nginx видит всех клиентов как один внутренний адрес —
+  # X-Real-IP и доказательства согласия (IP в legal_acceptances) ломаются.
+  # С Local клиентский IP сохраняется; nginx-proxy должен быть на том узле,
+  # куда приходит трафик (оба пода — на k8s-worker-node 192.168.50.12).
+  externalTrafficPolicy: Local
   selector:
     app: nginx-proxy
   ports:
