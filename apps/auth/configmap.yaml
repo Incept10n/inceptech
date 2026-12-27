@@ -88,12 +88,22 @@ data:
             use: 'sig'
             key: |
               {{- fileContent "/config/secrets/oidc_issuer_private_key" | nindent 14 }}
+        # Дефолтный refresh_token Authelia (90m) приводил к тому, что Outline
+        # при открытии после простоя >90m не мог обновить access token и
+        # отзывал сессию (sso_revoked). Для Outline — скользящие 30 дней.
+        lifespans:
+          custom:
+            outline:
+              access_token: '1h'
+              refresh_token: '30d'
+              id_token: '1h'
         clients:
           - client_id: 'outline'
             client_name: 'Outline'
             client_secret: '{{ secret "/config/secrets/oidc_client_secret_hash" }}'
             public: false
             authorization_policy: 'one_factor'
+            lifespan: 'outline'
             consent_mode: 'implicit'
             require_pkce: false
             redirect_uris:
