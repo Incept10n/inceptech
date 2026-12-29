@@ -103,6 +103,14 @@ spec:
             # API живёт под /api на том же домене, что лендинг.
             - name: YANDEX_REDIRECT_URL
               value: https://coffeely.inceptech.ru/api/auth/yandex/callback
+            # Кабинет владельца на поддомене: ссылки-приглашения и письма-
+            # напоминания об оплате ведут сюда. Публичной регистрации владельцев нет.
+            - name: OWNER_SITE_URL
+              value: https://owner.coffeely.inceptech.ru
+            - name: OWNER_INVITE_TTL
+              value: 72h
+            - name: BILLING_CABINET_URL
+              value: https://owner.coffeely.inceptech.ru/owner
             # Вход через Яндекс ID в приложении. Без YANDEX_CLIENT_ID фича
             # выключена: /auth/providers отдаёт false, кнопки в APK нет.
             - name: YANDEX_CLIENT_ID

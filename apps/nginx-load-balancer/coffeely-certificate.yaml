@@ -10,3 +10,4 @@ spec:
     kind: ClusterIssuer
   dnsNames:
     - coffeely.inceptech.ru
+    - owner.coffeely.inceptech.ru
